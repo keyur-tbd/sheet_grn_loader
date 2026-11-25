@@ -294,7 +294,19 @@ def load(src, tab, title, headers, rows, conn, dry_run):
     t = src['table']
     # Upsert on the line key: a line the sheet still carries is replaced by its current version (id and created_at
     # stay, processed_at moves); a line only in Supabase is left as it is; an unchanged line is not touched.
-    sets = ', '.join(f'{c} = excluded.{c}' for c in names if c not in key)
+    # A row carrying raw_data.o2c_correction was corrected from payment evidence (e.g. Amazon paid the invoice in full
+    # with no Shortage Claim, so the sheet's received_quantity was short). A later sheet version keeps that tag and
+    # never lowers the corrected received_quantity; it can still raise it.
+    tagged = f"public.{t}.raw_data ? 'o2c_correction'"
+    def _set(c):
+        if c == 'raw_data':
+            return (f"raw_data = case when {tagged} then excluded.raw_data || jsonb_build_object('o2c_correction', "
+                    f"public.{t}.raw_data->'o2c_correction') else excluded.raw_data end")
+        if c == 'received_quantity':
+            return (f"received_quantity = case when {tagged} then greatest(excluded.received_quantity, "
+                    f"public.{t}.received_quantity) else excluded.received_quantity end")
+        return f'{c} = excluded.{c}'
+    sets = ', '.join(_set(c) for c in names if c not in key)
     sql = (f"insert into public.{t} ({', '.join(names)}) values %s "
            f"on conflict ({', '.join(key)}) do update set {sets}, processed_at = now() "
            f"where public.{t}.row_hash is distinct from excluded.row_hash "
