@@ -18,6 +18,10 @@ CONFIDENTIAL. Nothing that identifies a person is written or logged:
 Every run REPLACES the table in one transaction (the sheet is the whole history). A read that comes
 back with less than half the rows already loaded is refused rather than written.
 
+The same run also loads the plant's direct salary for the Plant Costs board (Birbal 452): tab "Salary Export", rows with
+Group = Plant, column Total, summed by month -> public.plant_salary_month (month, total, headcount). Only the sums leave
+this process. A failure there is reported after the store load is safely written, and turns the run red.
+
 Environment: SUPABASE_DB_URL (+ SUPABASE_DB_SSLMODE / SUPABASE_DB_SSLROOTCERT),
 STAFF_SALARY_TOKEN_JSON (path to birbal@'s token; default D:\\Python\\Birbal\\salary_loader\\token_birbal.json).
 
@@ -167,6 +171,56 @@ def read_rows(svc):
     return list(agg.values()), dict(skipped)
 
 
+PLANT_TAB = 'Salary Export'
+PLANT_HEADERS = {'emp id': 'emp', 'month/ year': 'month', 'total': 'total', 'group': 'group'}
+
+
+def read_plant_totals(svc):
+    """{month: (total pay, distinct employees)} of the Plant group. Filters on the tab do not hide rows from the API."""
+    grid = svc.spreadsheets().values().get(
+        spreadsheetId=SHEET_ID, range=f"'{PLANT_TAB}'!A1:AD",
+        valueRenderOption='UNFORMATTED_VALUE', dateTimeRenderOption='FORMATTED_STRING',
+    ).execute().get('values', [])
+    idx = {}
+    for i, h in enumerate(grid[0] if grid else []):
+        key = norm(h).lower()
+        if key in PLANT_HEADERS and PLANT_HEADERS[key] not in idx:
+            idx[PLANT_HEADERS[key]] = i
+    missing = sorted(set(PLANT_HEADERS.values()) - set(idx))
+    if missing:
+        raise ValueError(f'tab {PLANT_TAB!r}: header(s) not found: {", ".join(missing)}')
+    total, people = defaultdict(float), defaultdict(set)
+    for n, row in enumerate(grid[1:], start=2):
+        cell = lambda f: row[idx[f]] if idx[f] < len(row) else None   # noqa: E731
+        if norm(cell('group')).lower() != 'plant':
+            continue
+        pay = num(cell('total'))
+        if pay is None:
+            raise ValueError(f'tab {PLANT_TAB!r} row {n}: a Plant row has no Total; refusing to load a short month')
+        m = parse_month(cell('month'))
+        total[m] += pay
+        people[m].add(norm(cell('emp')))
+    if not total:
+        raise ValueError(f'tab {PLANT_TAB!r}: no row with Group = Plant')
+    return {m: (round(total[m], 2), len(people[m])) for m in sorted(total)}
+
+
+def write_plant_totals(conn, totals):
+    with conn.cursor() as cur:
+        cur.execute("select to_regclass('public.plant_salary_month') is not null")
+        if not cur.fetchone()[0]:
+            log.info('public.plant_salary_month is not there yet (Birbal 452); plant salary skipped')
+            return
+        cur.execute('delete from public.plant_salary_month where not (month = any(%s::date[])) and month >= %s',
+                    (list(totals), min(totals)))
+        execute_values(cur, 'insert into public.plant_salary_month (month, total, headcount) values %s '
+                            'on conflict (month) do update set total = excluded.total, headcount = excluded.headcount, loaded_at = now() '
+                            'where (plant_salary_month.total, plant_salary_month.headcount) is distinct from (excluded.total, excluded.headcount)',
+                       [(m, t, n) for m, (t, n) in totals.items()])
+    conn.commit()
+    log.info('plant salary: %d months, %s to %s', len(totals), min(totals).strftime('%b-%y'), max(totals).strftime('%b-%y'))
+
+
 COLS = ['month', 'party_name', 'erp_name', 'person_key', 'city', 'designation', 'firm',
         'adj_gross_billing', 'salary_split']
 
@@ -217,7 +271,8 @@ def main():
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 
-    rows, skipped = read_rows(sheets_client())
+    svc = sheets_client()
+    rows, skipped = read_rows(svc)
     months = sorted({r['month'] for r in rows})
     per = defaultdict(int)
     for r in rows:
@@ -229,14 +284,16 @@ def main():
     if not rows:
         raise SystemExit('nothing read')
     if a.dry_run:
+        log.info('plant salary: %d months read', len(read_plant_totals(svc)))
         log.info('dry run: nothing written')
         return
     conn = connect()
     try:
         before = write(conn, rows, months)
+        log.info('replaced %d rows with %d', before, len(rows))
+        write_plant_totals(conn, read_plant_totals(svc))      # after the store rows are committed
     finally:
         conn.close()
-    log.info('replaced %d rows with %d', before, len(rows))
 
 
 if __name__ == '__main__':
