@@ -284,19 +284,25 @@ def main():
     log.info('%d file(s) to read', len(files))
 
     per_file, batch = [], {}                # [(file, {rpo_no: lines})]; item -> (size, file)
+    batch_month = {}                        # item -> month of the file its global batch size came from
     for f in files:
         dtab, dh, btab, bh = find_tabs(sheets, f)
+        # batch sizes first: every order line carries the batch size of ITS OWN file (they change over time)
+        sizes = parse_batch(read_tab(sheets, f, btab), bh) if btab is not None else {}
+        fm = file_month(f['name']) or dt.date(2000, 1, 1)
+        for item, size in sizes.items():
+            if item not in batch or fm >= batch_month[item]:        # the fallback table: the latest MONTH's file wins
+                batch[item], batch_month[item] = (size, f['name']), fm
         if dtab is None:
             log.warning('%s: no tab with the production order lines (Item No. / Starting Date-Time / Quantity / RPO); skipped', f['name'])
         else:
             orders, skipped = parse_demand(read_tab(sheets, f, dtab), dh, file_month(f['name']))
             log.info('%s / %s: %d orders, %d lines%s', f['name'], dtab, len(orders), sum(map(len, orders.values())),
                      f'; skipped {skipped}' if skipped else '')
+            for lines in orders.values():
+                for r in lines:
+                    r['batch'] = sizes.get(r['item_no'])
             per_file.append((f, orders))
-        if btab is not None:
-            sizes = parse_batch(read_tab(sheets, f, btab), bh)
-            for item, size in sizes.items():
-                batch[item] = (size, f['name'])
     if not per_file and not batch:
         log.info('nothing to load')
         return 0
@@ -305,9 +311,11 @@ def main():
     try:
         with conn.cursor() as cur:
             cur.execute("set statement_timeout = '300000'")
-            cur.execute("select to_regclass('public.plant_rpo_demand'), to_regclass('public.ref_plant_batch_size')")
+            cur.execute("""select to_regclass('public.plant_rpo_demand'), to_regclass('public.ref_plant_batch_size'),
+                                  (select 1 from information_schema.columns where table_schema = 'public'
+                                    and table_name = 'plant_rpo_demand' and column_name = 'batch_size')""")
             if None in cur.fetchone():
-                log.warning('Birbal migration 512 is not applied yet; nothing written')
+                log.warning('Birbal migrations 512 / 513 are not applied yet; nothing written')
                 return 0
 
             # refuse a file whose order numbers the ERP does not know (a wrong financial year, an RPO column holding
@@ -339,26 +347,26 @@ def main():
 
             changed_orders = 0
             if demand:
-                cur.execute("""select rpo_no, item_no, quantity, start_date from public.plant_rpo_demand
+                cur.execute("""select rpo_no, item_no, quantity, start_date, batch_size from public.plant_rpo_demand
                                 where rpo_no = any(%s)""", (list(demand),))
                 held = {}
-                for rpo, item, qty, start in cur.fetchall():
-                    held.setdefault(rpo, []).append((item, '', qty, start))
+                for rpo, item, qty, start, size in cur.fetchall():
+                    held.setdefault(rpo, []).append((item, '', qty, f'{start}|{float(size) if size is not None else None}'))
                 rows, replace = [], []
                 for rpo, (f, lines) in demand.items():
-                    new = key_of([(r['item_no'], '', r['quantity'], r['start']) for r in lines])
+                    new = key_of([(r['item_no'], '', r['quantity'], f"{r['start']}|{r['batch']}") for r in lines])
                     if new == key_of(held.get(rpo, [])):
                         continue
                     replace.append(rpo)
                     rows += [(rpo, i, r['item_no'], r['item_name'], r['start'], r['due'], r['quantity'], r['finished'],
-                              r['lot'], f['name'], f['id']) for i, r in enumerate(lines, 1)]
+                              r['lot'], f['name'], f['id'], r['batch']) for i, r in enumerate(lines, 1)]
                 changed_orders = len(replace)
                 log.info('demand: %d of %d orders new or changed (%d lines)', changed_orders, len(demand), len(rows))
                 if replace and not args.dry_run:
                     cur.execute('delete from public.plant_rpo_demand where rpo_no = any(%s)', (replace,))
                     execute_values(cur, """insert into public.plant_rpo_demand
                         (rpo_no, line_no, item_no, item_name, start_date, due_date, quantity, finished_qty, lot_no,
-                         source_file, source_file_id) values %s""", rows, page_size=1000)
+                         source_file, source_file_id, batch_size) values %s""", rows, page_size=1000)
 
             changed_sizes = 0
             if batch:
