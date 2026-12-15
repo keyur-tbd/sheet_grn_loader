@@ -8,6 +8,9 @@ on:
       source:
         description: 'zepto | amazon | flipkart_quick | all'
         default: 'all'
+      cwo_all:
+        description: 'cwo: read every monthly CWO file, not only those changed in the last 45 days (yes / no)'
+        default: 'no'
 
 # a late scheduled run must not overlap the next one
 concurrency:
@@ -274,6 +277,37 @@ jobs:
           SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
           AR_SHEET_TOKEN_JSON: token_birbal_drive.json
         run: python ar_sheet_loader.py
+
+  # Birbal's Plant > Demand vs Production (migration 512): the plant team's monthly "cwo <Month>'<yy>" sheets in the
+  # Drive folder cwo_2026 -- the production order lines (the demand) and the batch sizes -> public.plant_rpo_demand +
+  # ref_plant_batch_size. Files changed in the last 45 days, written only when they moved. Same birbal@ Drive token as
+  # rtv_support; after ar_sheet, so one job on that token reads at a time. Next year's folder: CWO_FOLDER_IDS below.
+  cwo:
+    needs: ar_sheet
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - name: Restore birbal@'s Drive token
+        id: token
+        env:
+          TOKEN_B64: ${{ secrets.RTV_SUPPORT_TOKEN_JSON_B64 }}
+        run: |
+          if [ -z "$TOKEN_B64" ]; then echo "RTV_SUPPORT_TOKEN_JSON_B64 is not set; skipping"; echo "skip=1" >> "$GITHUB_OUTPUT"; exit 0; fi
+          echo "$TOKEN_B64" | base64 -d > token_birbal_drive.json
+      - name: Consignment work orders
+        if: steps.token.outputs.skip != '1'
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          CWO_TOKEN_JSON: token_birbal_drive.json
+          CWO_ALL: ${{ github.event.inputs.cwo_all == 'yes' && '--all' || '' }}
+          # CWO_FOLDER_IDS: '1GN6msUo_w-6Vs8YTRl4qlULHw8HEc78R,<cwo_2027 folder id>'
+        run: python cwo_loader.py $CWO_ALL
 
   # Shipper carton sizes for Birbal's WIP intercity freight (migration 163) from the logistics team's "Pending POs"
   # sheet, tab "Carton & MRP". Rewrites wip.ref_carton_size and rebuilds the per-SKU freight only when the sheet
