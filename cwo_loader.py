@@ -60,6 +60,7 @@ SHEET_MIME = 'application/vnd.google-apps.spreadsheet'
 SHEETS_EPOCH = dt.date(1899, 12, 30)
 RECENT_DAYS = 45
 ITEM_RE = re.compile(r'^[A-Z]{2,3}/\d+$')
+RPO_RE = re.compile(r'^RPO(\d{2})-0*(\d+)$')
 HEAD_ROWS = 15                              # the header row sits inside the first rows of a tab
 
 DEMAND_HEADERS = {
@@ -218,11 +219,14 @@ def parse_demand(grid, head, ref=None):
             if item:
                 skipped['not an item code'] = skipped.get('not an item code', 0) + 1
             continue
-        n, qty = num(cell(row, 'rpo')), num(cell(row, 'quantity'))
-        if n is None or n <= 0 or n != int(n) or qty is None:
+        # the RPO column: the order's running number (104), or in the early-2026 files the whole number (RPO26-00120)
+        rc, qty = cell(row, 'rpo'), num(cell(row, 'quantity'))
+        full = RPO_RE.match(norm(rc).upper())
+        n = f'RPO{full.group(1)}-{int(full.group(2)):05d}' if full else num(rc)
+        if qty is None or n is None or (not full and (n <= 0 or n != int(n))):
             skipped['no RPO number or quantity'] = skipped.get('no RPO number or quantity', 0) + 1
             continue
-        raw.append({'n': int(n), 'item_no': item, 'item_name': norm(cell(row, 'item_name')) or None,
+        raw.append({'n': n if full else int(n), 'item_no': item, 'item_name': norm(cell(row, 'item_name')) or None,
                     'start': as_date(cell(row, 'start'), ref), 'due': as_date(cell(row, 'due'), ref), 'quantity': qty,
                     'finished': num(cell(row, 'finished')), 'lot': norm(cell(row, 'lot')) or None})
     # an order's lines share one start date; a line with an unreadable date takes its order's
@@ -236,7 +240,7 @@ def parse_demand(grid, head, ref=None):
         if not s:
             skipped['order without a start date'] = skipped.get('order without a start date', 0) + 1
             continue
-        orders.setdefault(rpo_no(r['n'], s), []).append(dict(r, start=r['start'] or s))
+        orders.setdefault(r['n'] if isinstance(r['n'], str) else rpo_no(r['n'], s), []).append(dict(r, start=r['start'] or s))
     return orders, skipped
 
 
@@ -279,8 +283,7 @@ def main():
         files = [f for f in files if f['modifiedTime'] >= cut]
     log.info('%d file(s) to read', len(files))
 
-    demand, batch = {}, {}                  # rpo_no -> (file, lines); item -> (size, file)
-    read_ids = []                           # files whose production order lines were read this run
+    per_file, batch = [], {}                # [(file, {rpo_no: lines})]; item -> (size, file)
     for f in files:
         dtab, dh, btab, bh = find_tabs(sheets, f)
         if dtab is None:
@@ -289,14 +292,12 @@ def main():
             orders, skipped = parse_demand(read_tab(sheets, f, dtab), dh, file_month(f['name']))
             log.info('%s / %s: %d orders, %d lines%s', f['name'], dtab, len(orders), sum(map(len, orders.values())),
                      f'; skipped {skipped}' if skipped else '')
-            read_ids.append(f['id'])
-            for k, lines in orders.items():
-                demand[k] = (f, lines)
+            per_file.append((f, orders))
         if btab is not None:
             sizes = parse_batch(read_tab(sheets, f, btab), bh)
             for item, size in sizes.items():
                 batch[item] = (size, f['name'])
-    if not demand and not batch:
+    if not per_file and not batch:
         log.info('nothing to load')
         return 0
 
@@ -309,19 +310,21 @@ def main():
                 log.warning('Birbal migration 512 is not applied yet; nothing written')
                 return 0
 
-            # refuse a file whose order numbers the ERP does not know (a wrong financial year, a mistyped RPO column)
+            # refuse a file whose order numbers the ERP does not know (a wrong financial year, an RPO column holding
+            # something else) BEFORE it is merged with the others, so its numbers cannot displace a good file's orders
+            every = sorted({k for _, orders in per_file for k in orders})
             cur.execute("""select distinct "Order_No" from public.bc_item_ledger_entries
-                            where "Entry_Type" = 'Output' and "Order_No" = any(%s)""", (list(demand),))
+                            where "Entry_Type" = 'Output' and "Order_No" = any(%s)""", (every,))
             known = {r[0] for r in cur.fetchall()}
-            by_file = {}
-            for k, (f, _) in demand.items():
-                by_file.setdefault(f['id'], [f, []])[1].append(k)
-            for f, keys in by_file.values():
-                hit = sum(1 for k in keys if k in known)
-                if hit * 2 < len(keys):
-                    log.error('%s: only %d of its %d production orders have output in the ERP; file refused', f['name'], hit, len(keys))
-                    for k in keys:
-                        demand.pop(k)
+            demand, read_ids = {}, []       # rpo_no -> (file, lines); files accepted this run
+            for f, orders in per_file:
+                hit = sum(1 for k in orders if k in known)
+                if not orders or hit * 2 < len(orders):
+                    log.error('%s: only %d of its %d production orders have output in the ERP; file refused', f['name'], hit, len(orders))
+                    continue
+                read_ids.append(f['id'])
+                for k, lines in orders.items():
+                    demand[k] = (f, lines)
 
             # an order a file used to give and no longer does (the team removed it, or an earlier run numbered it
             # wrongly): drop it, but only for files read in full this run and never an order another file now gives
