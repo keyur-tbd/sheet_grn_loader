@@ -110,12 +110,36 @@ def num(v):
         return None
 
 
-def as_date(v):
-    """A sheet date: a serial number, or text typed day first (02-11-26 17:00:00, 6-11-2026, 02/11/2026)."""
+MONTHS = {m: i for i, m in enumerate(
+    ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'], 1)}
+
+
+def file_month(name: str):
+    """The middle of the month a file is named after ("11. cwo Nov'26", "6. cwo June' 26", "9.cwo Sept'26")."""
+    for m in re.finditer(r"([A-Za-z]{3,9})\s*'?\s*(\d{2})\b", name):
+        k = m.group(1)[:3].lower()
+        if k in MONTHS:
+            return dt.date(2000 + int(m.group(2)), MONTHS[k], 15)
+    return None
+
+
+def as_date(v, ref=None):
+    """A sheet date: text typed day first (02-11-26 17:00:00, 6-11-2026, 02/11/2026), or a serial number.
+
+    The ERP export is pasted as day-month-year text into sheets that read dates month first. A day above 12 stays
+    text; a day up to 12 silently becomes a real date with day and month SWAPPED (2 Nov is stored as 11 Feb). So a
+    serial is read both ways and the reading nearer `ref` (the middle of the file's month) is taken; without a ref
+    it is taken as stored."""
     if isinstance(v, bool) or v is None or v == '':
         return None
     if isinstance(v, (int, float)):
-        return SHEETS_EPOCH + dt.timedelta(days=int(v)) if 30000 < v < 80000 else None
+        if not 30000 < v < 80000:
+            return None
+        d = SHEETS_EPOCH + dt.timedelta(days=int(v))
+        if ref is None or d.day > 12:
+            return d
+        swapped = dt.date(d.year, d.day, d.month)
+        return swapped if abs((swapped - ref).days) < abs((d - ref).days) else d
     m = re.match(r'^\s*(\d{1,2})[-/.](\d{1,2})[-/.](\d{2}|\d{4})\b', str(v))
     if not m:
         return None
@@ -184,7 +208,7 @@ def read_tab(sheets, f, title):
         dateTimeRenderOption='SERIAL_NUMBER'), f'{f["name"]} / {title}').get('values', [])
 
 
-def parse_demand(grid, head):
+def parse_demand(grid, head, ref=None):
     idx = header_index(grid[head], DEMAND_HEADERS)
     cell = lambda row, k: row[idx[k]] if k in idx and idx[k] < len(row) else None   # noqa: E731
     raw, skipped = [], {}
@@ -199,7 +223,7 @@ def parse_demand(grid, head):
             skipped['no RPO number or quantity'] = skipped.get('no RPO number or quantity', 0) + 1
             continue
         raw.append({'n': int(n), 'item_no': item, 'item_name': norm(cell(row, 'item_name')) or None,
-                    'start': as_date(cell(row, 'start')), 'due': as_date(cell(row, 'due')), 'quantity': qty,
+                    'start': as_date(cell(row, 'start'), ref), 'due': as_date(cell(row, 'due'), ref), 'quantity': qty,
                     'finished': num(cell(row, 'finished')), 'lot': norm(cell(row, 'lot')) or None})
     # an order's lines share one start date; a line with an unreadable date takes its order's
     starts = {}
@@ -256,14 +280,16 @@ def main():
     log.info('%d file(s) to read', len(files))
 
     demand, batch = {}, {}                  # rpo_no -> (file, lines); item -> (size, file)
+    read_ids = []                           # files whose production order lines were read this run
     for f in files:
         dtab, dh, btab, bh = find_tabs(sheets, f)
         if dtab is None:
             log.warning('%s: no tab with the production order lines (Item No. / Starting Date-Time / Quantity / RPO); skipped', f['name'])
         else:
-            orders, skipped = parse_demand(read_tab(sheets, f, dtab), dh)
+            orders, skipped = parse_demand(read_tab(sheets, f, dtab), dh, file_month(f['name']))
             log.info('%s / %s: %d orders, %d lines%s', f['name'], dtab, len(orders), sum(map(len, orders.values())),
                      f'; skipped {skipped}' if skipped else '')
+            read_ids.append(f['id'])
             for k, lines in orders.items():
                 demand[k] = (f, lines)
         if btab is not None:
@@ -296,6 +322,17 @@ def main():
                     log.error('%s: only %d of its %d production orders have output in the ERP; file refused', f['name'], hit, len(keys))
                     for k in keys:
                         demand.pop(k)
+
+            # an order a file used to give and no longer does (the team removed it, or an earlier run numbered it
+            # wrongly): drop it, but only for files read in full this run and never an order another file now gives
+            gone = []
+            if read_ids:
+                cur.execute('select distinct rpo_no from public.plant_rpo_demand where source_file_id = any(%s)', (read_ids,))
+                gone = [r[0] for r in cur.fetchall() if r[0] not in demand]
+                if gone:
+                    log.info('demand: %d order(s) no longer in their file, removed: %s', len(gone), ', '.join(sorted(gone)[:20]))
+                    if not args.dry_run:
+                        cur.execute('delete from public.plant_rpo_demand where rpo_no = any(%s)', (gone,))
 
             changed_orders = 0
             if demand:
@@ -338,7 +375,7 @@ def main():
                 conn.rollback()
                 log.info('dry run: nothing written')
                 return 0
-            if changed_orders or changed_sizes:
+            if changed_orders or changed_sizes or gone:
                 try:
                     cur.execute("select 1 from information_schema.tables where table_schema='public' and table_name='workflow_logs'")
                     if cur.fetchone():
@@ -350,7 +387,7 @@ def main():
                 except Exception as e:                        # noqa: BLE001
                     log.warning('workflow_logs not written: %s', str(e)[:100])
         conn.commit()
-        if changed_orders or changed_sizes:
+        if changed_orders or changed_sizes or gone:
             conn.autocommit = True
             with conn.cursor() as cur:
                 cur.execute("select to_regprocedure('app.refresh_plant_production()')")
