@@ -286,7 +286,7 @@ jobs:
     needs: ar_sheet
     if: ${{ always() }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -316,6 +316,15 @@ jobs:
           SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
           CWO_TOKEN_JSON: token_birbal_drive.json
         run: python indent_loader.py
+      # Birbal's Dispatch & Stock (migration 529): the plant's Demand & Supply sheets, one per consignment -- allocation per
+      # warehouse and demand -> public.plant_consignment*. Only files that are new or changed; the first run reads them all.
+      - name: Dispatch plans
+        if: ${{ !cancelled() && steps.token.outputs.skip != '1' }}
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          CWO_TOKEN_JSON: token_birbal_drive.json
+          # DISPATCH_PLAN_FOLDER_IDS: '1hNDiQg_38_e5hehPKKD03ls500OQI5F7,<FY 28 folder id>'
+        run: python dispatch_plan_loader.py
 
   # Shipper carton sizes for Birbal's WIP intercity freight (migration 163) from the logistics team's "Pending POs"
   # sheet, tab "Carton & MRP". Rewrites wip.ref_carton_size and rebuilds the per-SKU freight only when the sheet
