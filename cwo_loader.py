@@ -3,7 +3,8 @@
 Plant > Demand vs Production (migration 512).
 
 Source: the plant team's monthly Google Sheets "N. cwo <Month>'<yy>" in the Drive folder cwo_2026
-(1GN6msUo_w-6Vs8YTRl4qlULHw8HEc78R, shared with birbal@). Two tabs are read from each file, found by their
+(1GN6msUo_w-6Vs8YTRl4qlULHw8HEc78R, shared with birbal@), and any file of that name shared with birbal@ on its own by
+someone at the company (December 2026 came that way, outside the folder). Two tabs are read from each file, found by their
 HEADERS, not their names:
 
   * "RPO Output ILE": the team's export of the ERP's production order lines -- Item No. | Description |
@@ -61,6 +62,8 @@ SHEETS_EPOCH = dt.date(1899, 12, 30)
 RECENT_DAYS = 45
 ITEM_RE = re.compile(r'^[A-Z]{2,3}/\d+$')
 RPO_RE = re.compile(r'^RPO(\d{2})-0*(\d+)$')
+SHARED_NAME_RE = re.compile(r"^\s*\d{1,2}\s*\.\s*cwo\b", re.I)   # "12. cwo Dec'26"
+OWNER_DOMAIN = '@thebakersdozen.in'         # a file shared on its own counts only when a colleague owns it
 HEAD_ROWS = 15                              # the header row sits inside the first rows of a tab
 
 DEMAND_HEADERS = {
@@ -156,6 +159,27 @@ def rpo_no(number: int, start: dt.date) -> str:
     return f'RPO{fy % 100:02d}-{number:05d}'
 
 
+def list_shared(drive):
+    """CWO files shared with birbal@ directly, not through the folder. Anyone can share a file with an address, so
+    only a file named like the team's AND owned by a colleague is taken (its order numbers are still checked)."""
+    out, token = [], None
+    while True:
+        r = with_retry(drive.files().list(
+            q=f"sharedWithMe and trashed=false and name contains 'cwo' and mimeType='{SHEET_MIME}'", pageSize=200,
+            pageToken=token, fields='nextPageToken, files(id,name,modifiedTime,owners(emailAddress))'), 'list shared')
+        for f in r.get('files', []):
+            owners = [o.get('emailAddress', '').lower() for o in f.pop('owners', [])]
+            if not SHARED_NAME_RE.match(f['name']) or file_month(f['name']) is None:
+                continue
+            if not owners or not all(o.endswith(OWNER_DOMAIN) for o in owners):
+                log.warning('%s: shared by someone outside the company; skipped', f['name'])
+                continue
+            out.append(f)
+        token = r.get('nextPageToken')
+        if not token:
+            return out
+
+
 def list_files(drive, folder_ids):
     out = []
     for fid in folder_ids:
@@ -169,6 +193,8 @@ def list_files(drive, folder_ids):
             token = r.get('nextPageToken')
             if not token:
                 break
+    have = {f['id'] for f in out}
+    out += [f for f in list_shared(drive) if f['id'] not in have]
     return sorted(out, key=lambda f: f['modifiedTime'])       # oldest first: a newer file wins
 
 
