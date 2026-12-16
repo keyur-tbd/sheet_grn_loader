@@ -308,6 +308,14 @@ jobs:
           CWO_ALL: ${{ github.event.inputs.cwo_all == 'yes' && '--all' || '' }}
           # CWO_FOLDER_IDS: '1GN6msUo_w-6Vs8YTRl4qlULHw8HEc78R,<cwo_2027 folder id>'
         run: python cwo_loader.py $CWO_ALL
+      # Birbal's PO to payment, "By indent" (migration 520): the plant's Monthly Indent sheet -> public.plant_indent_lines +
+      # plant_indent_items
+      - name: Monthly indents
+        if: ${{ !cancelled() && steps.token.outputs.skip != '1' }}
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          CWO_TOKEN_JSON: token_birbal_drive.json
+        run: python indent_loader.py
 
   # Shipper carton sizes for Birbal's WIP intercity freight (migration 163) from the logistics team's "Pending POs"
   # sheet, tab "Carton & MRP". Rewrites wip.ref_carton_size and rebuilds the per-SKU freight only when the sheet

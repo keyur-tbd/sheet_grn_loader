@@ -277,7 +277,9 @@ def parse_batch(grid, head):
     for row in grid[head + 1:]:
         item = norm(row[ci] if ci < len(row) else '').upper()
         size = num(row[bi] if bi < len(row) else None)
-        if ITEM_RE.match(item) and size and size > 0:
+        # a size of 1 is the sheet's placeholder for a product not set up yet (July 2026: FG/0151, FG/0152); left out, so
+        # the product takes the size a later file gives it
+        if ITEM_RE.match(item) and size and size > 1:
             out[item] = size
     return out
 
