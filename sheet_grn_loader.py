@@ -57,6 +57,13 @@ SOURCES = {
         'header_row': 1,
         'columns': {},           # filled after --discover once the sheet is shared with the loader account
         'line_key': ('po_no', 'sku'),   # upsert key; status moves PENDING_GRN -> COMPLETED in place
+        # 2026-12-14: a new export was pasted under the old one, so 11,115 lines stood twice, and the sheet was then sorted,
+        # so the row order does not say which copy is newer. A line only moves forward, so the copy furthest along is the
+        # newer one: by status, then by the quantities (checked on that day's pairs: 7,762 of 7,762 agree with the newer
+        # export's product names, and its GRN quantity is never the lower). A status not listed here stops the load.
+        'progress': {'column': 'status', 'then': ('grn_quantity', 'asn_quantity', 'qty'),
+                     'order': {'PENDING_ACKNOWLEDGEMENT': 1, 'ASN_CREATED': 2, 'PENDING_GRN': 3, 'EXPIRED': 4, 'CANCELLED': 4,
+                               'GRN_DONE': 5, 'COMPLETED': 6}},
         # 2026-09-21: the sheet lacked almost every qty >= 100 PO line up to Jun-2026, so those 4,285 lines were backfilled
         # from the portal PO export in Drive "6) PO Data/Zepto PO Data" (drive_file_id below). The sheet wins: once it
         # carries the same PO x SKU, the backfilled row is deleted, so a re-export can never double-count a receipt.
@@ -217,6 +224,27 @@ def read_tab(svc, sheet_id, tab, header_row):
     return headers, rows
 
 
+def keep_latest(src, uniq, cols, kidx):
+    """A line on more than one sheet row (a new export pasted under the old): keep the copy furthest along, for a source
+    with a 'progress' rule. Returns (rows, keys still repeated); a tie differs in wording only and is settled by row_hash,
+    so the same sheet always gives the same answer."""
+    groups = {}
+    for row in uniq:
+        groups.setdefault(tuple(row[i] for i in kidx), []).append(row)
+    clash = [k for k, g in groups.items() if len(g) > 1]
+    rule = src.get('progress')
+    if not clash or not rule:
+        return uniq, clash
+    si, order = 5 + cols.index(rule['column']), rule['order']
+    qi = [5 + cols.index(c) for c in rule['then']]
+    unknown = {str(row[si]) for k in clash for row in groups[k]} - set(order)
+    if unknown:
+        log.error('status %s is not in the progress order, so the newer copy of a repeated line cannot be told', sorted(unknown))
+        return uniq, clash
+    rank = lambda row: (order[row[si]], *(row[i] or 0 for i in qi), row[0])      # noqa: E731
+    return [max(g, key=rank) for g in groups.values()], []
+
+
 # ------------------------------------------------------------------ database
 def connect():
     dsn = os.environ['SUPABASE_DB_URL']
@@ -283,10 +311,10 @@ def load(src, tab, title, headers, rows, conn, dry_run):
     missing = [k for k in key if k not in cols]
     if missing: raise RuntimeError(f'line_key columns {missing} are not in the sheet headers of {title} / {tab}')
     kidx = [5 + cols.index(k) for k in key]
-    count = {}
-    for row in uniq:
-        k = tuple(row[i] for i in kidx); count[k] = count.get(k, 0) + 1
-    clash = [k for k, n in count.items() if n > 1]
+    n_read = len(uniq)
+    uniq, clash = keep_latest(src, uniq, cols, kidx)
+    if len(uniq) < n_read:
+        log.info('%s / %s: %d lines stood on more than one row; the copy furthest along was kept', title, tab, n_read - len(uniq))
     if clash:   # the upsert would keep only one of them; stop rather than lose a line
         raise RuntimeError(f'{len(clash)} {key} keys appear on more than one sheet row (e.g. {clash[:3]}); the line key no longer identifies a line')
     if dry_run or not uniq: return 0, 0
