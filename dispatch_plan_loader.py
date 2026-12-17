@@ -12,7 +12,7 @@ name among the VISIBLE ones (old files carry hidden earlier copies) and read by 
   * "Production plan": Item code ... Total Demand ... Batch Size, and the dispatch date above -> public.plant_consignment_item.
 
 A file is read when it is new or its Drive modified time moved, so the first run reads every consignment and later runs only
-what the team touched. A consignment is replaced whole. A file is refused when its number differs from the one inside it, or
+what the team touched. A consignment is replaced whole. A file is refused when its number and date differ from those inside it, or
 when its warehouse columns do not add up to its own "Total Allocated Qty". After a change Birbal's snapshots are rebuilt.
 
 This repository is public: the log says how many files and lines, never quantities.
@@ -41,7 +41,7 @@ from cwo_loader import ITEM_RE, SHEET_MIME, as_date, connect, google, norm, num,
 
 DEFAULT_FOLDERS = '1hNDiQg_38_e5hehPKKD03ls500OQI5F7'        # FY 27
 FOLDER_MIME = 'application/vnd.google-apps.folder'
-NAME_RE = re.compile(r'^\s*C\s*-\s*0*(\d{1,4})\s+(\d{1,2})\.(\d{1,2})\.(\d{4})\b', re.I)
+NAME_RE = re.compile(r'^\s*C\s*-\s*0*(\d{1,4})\s+(\d{1,2})\.?(\d{1,2})\.(\d{4})\b', re.I)   # C-037 is '2406.2026'
 PAUSE = 1.2                                 # two reads a file against a quota of 60 a minute
 WAREHOUSES = [                              # how a column title starts -> the ERP's location
     (('mum',), 'WH/0002'), (('hbad', 'hyd'), 'WH/0003'), (('bang', 'beng', 'blr'), 'WH/0004'),
@@ -108,7 +108,7 @@ def pick_tab(titles, name):
 
 
 def header_row(grid, *needed):
-    for i, row in enumerate(grid[:15]):
+    for i, row in enumerate(grid):                           # June 2026: a stock cover block sits above the plan
         cells = [norm(c).lower() for c in row]
         if all(n in cells for n in needed):
             return i, cells
@@ -126,14 +126,14 @@ def parse_plan(grid):
         raise Refused('no warehouse names over the dispatch plan')
     ic, tot = cells.index('item code'), cells.index('total allocated qty')
     nm = cells.index('item name') if 'item name' in cells else None
-    end = cells.index('fg') if 'fg' in cells else len(cells)
+    end = next((i for i in range(tot + 1, len(cells)) if cells[i].startswith('fg')), len(cells))   # 'FG', 'FG old Mrp'
     cols, wh = [], None
     for c in range(tot + 1, end):
         title = norm(at(grid[h - 1], c))
         if title:                                            # merged over its two columns: the text sits on the first
             wh = warehouse_of(title)
             if wh is None:
-                raise Refused(f'unknown warehouse column "{title}"')
+                raise Refused(f'unknown warehouse name over column {c + 1}')
         if cells[c] == 'allo qty':
             if wh is None:
                 raise Refused('a quantity column without a warehouse name')
@@ -152,15 +152,15 @@ def parse_plan(grid):
             if q > 0:
                 old = out.get((w, item), (None, 0, 0))
                 out[(w, item)] = (norm(at(row, nm)) or None, old[1] + (num(at(row, cc)) or 0), old[2] + q)
-            elif q < 0:
+            elif q < 0 and w != 'WH/0007':                   # Ahmedabad takes what is left at the plant, below 0 when stock is
                 raise Refused('a negative allocation')
     if abs(total - parts) > 1:
         raise Refused('the warehouse columns do not add up to Total Allocated Qty')
-    # the totals on the first row, under the same headers
+    # the totals two rows up, under the same headers
     avail = after = None
     for label in ('total qty for all', 'stock after'):
         if label in cells:
-            v = num(at(grid[0], cells.index(label)))
+            v = num(at(grid[max(h - 2, 0)], cells.index(label)))
             avail, after = (v, after) if label == 'total qty for all' else (avail, v)
     return [(w, i, n, c, q) for (w, i), (n, c, q) in out.items()], avail, after
 
@@ -171,10 +171,11 @@ def parse_demand(grid, f):
     ic, dc = cells.index('item code'), cells.index('total demand')
     nm = cells.index('item') if 'item' in cells else None
     bc = cells.index('batch size') if 'batch size' in cells else None
-    cons, dispatch = None, None
+    cons, dispatch, dated = None, None, False
     for row in grid[:h]:
         for c, v in enumerate(row):
             label = norm(v).lower()
+            dated = dated or (isinstance(v, (int, float)) and as_date(v, f['day']) == f['day'])
             if label.startswith('cons'):
                 cons = num(at(row, c + 1))
             elif label == 'dispatch date':
@@ -187,7 +188,10 @@ def parse_demand(grid, f):
                         except ValueError:
                             pass
     if cons is None or int(cons) != f['cons']:
-        raise Refused('the consignment number inside differs from the file name')
+        # a sheet copied from the last one can keep its number (C-036 says 035): the production date then has to agree
+        if not dated or cons is None or abs(int(cons) - f['cons']) != 1:
+            raise Refused('the consignment number inside differs from the file name')
+        log.warning('%s: the number inside is the neighbouring one, its date matches the file name', f['rpo'])
     if dispatch is None or not 0 <= (dispatch - f['day']).days <= 10:
         log.warning('%s: no usable dispatch date, the day after the file date is used', f['rpo'])
         dispatch = f['day'] + dt.timedelta(days=1)
