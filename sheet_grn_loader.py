@@ -341,6 +341,15 @@ def load(src, tab, title, headers, rows, conn, dry_run):
            f"returning (xmax = 0)")
     inserted = updated = 0
     with conn.cursor() as cur:
+        # Keep the bulk upserts out of pg_stat_statements: every distinct row count is a new entry with a very long
+        # text, and Supabase's exporter re-reads that history constantly, spilling it to temp files (Dec 2026).
+        # LOCAL = this transaction only; the savepoint keeps the load going if the role may not set it.
+        cur.execute('savepoint quiet_stats')
+        try:
+            cur.execute("set local pg_stat_statements.track = 'none'")
+        except psycopg2.Error:
+            cur.execute('rollback to savepoint quiet_stats')
+        cur.execute('release savepoint quiet_stats')
         for i in range(0, len(uniq), 500):
             res = execute_values(cur, sql, uniq[i:i + 500], template='(' + ', '.join(['%s'] * 5 + ['%s'] * len(cols)) + ')', page_size=500, fetch=True)
             ins = sum(1 for (x,) in res if x)
