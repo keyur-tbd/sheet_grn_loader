@@ -62,8 +62,11 @@ SOURCES = {
         # newer one: by status, then by the quantities (checked on that day's pairs: 7,762 of 7,762 agree with the newer
         # export's product names, and its GRN quantity is never the lower). A status not listed here stops the load.
         'progress': {'column': 'status', 'then': ('grn_quantity', 'asn_quantity', 'qty'),
-                     'order': {'PENDING_ACKNOWLEDGEMENT': 1, 'ASN_CREATED': 2, 'PENDING_GRN': 3, 'EXPIRED': 4, 'CANCELLED': 4,
+                     'order': {'PENDING_ACKNOWLEDGEMENT': 1, 'PENDING_ASN_CREATION': 1, 'ASN_CREATED': 2, 'PENDING_GRN': 3, 'EXPIRED': 4, 'CANCELLED': 4,
                                'GRN_DONE': 5, 'COMPLETED': 6}},
+        # 2026-12-22: the portal's PO report now loads itself daily (payment_advice_scheduler load_zepto_po.py). The sheet is
+        # the same export pasted later, so it may only move such a line forward, never put an older version back.
+        'live_source': 'Zepto portal PO report',
         # 2026-09-21: the sheet lacked almost every qty >= 100 PO line up to Jun-2026, so those 4,285 lines were backfilled
         # from the portal PO export in Drive "6) PO Data/Zepto PO Data" (drive_file_id below). The sheet wins: once it
         # carries the same PO x SKU, the backfilled row is deleted, so a re-export can never double-count a receipt.
@@ -245,6 +248,18 @@ def keep_latest(src, uniq, cols, kidx):
     return [max(g, key=rank) for g in groups.values()], []
 
 
+def live_guard(src):
+    """SQL: a line last written by the source's live feed is replaced only by a sheet version further along."""
+    if not src.get('live_source'):
+        return ''
+    t, rule = f"public.{src['table']}", src['progress']
+    def rank(row):
+        whens = ' '.join(f"when '{s}' then {n}" for s, n in rule['order'].items())
+        return (f"(case {row}.{rule['column']} {whens} else 0 end, "
+                + ', '.join(f"coalesce({row}.{c}, 0)" for c in rule['then']) + ')')
+    return f"and ({t}.source_file is distinct from '{src['live_source']}' or {rank('excluded')} > {rank(t)}) "
+
+
 # ------------------------------------------------------------------ database
 def connect():
     dsn = os.environ['SUPABASE_DB_URL']
@@ -337,7 +352,7 @@ def load(src, tab, title, headers, rows, conn, dry_run):
     sets = ', '.join(_set(c) for c in names if c not in key)
     sql = (f"insert into public.{t} ({', '.join(names)}) values %s "
            f"on conflict ({', '.join(key)}) do update set {sets}, processed_at = now() "
-           f"where public.{t}.row_hash is distinct from excluded.row_hash "
+           f"where public.{t}.row_hash is distinct from excluded.row_hash {live_guard(src)}"
            f"returning (xmax = 0)")
     inserted = updated = 0
     with conn.cursor() as cur:
