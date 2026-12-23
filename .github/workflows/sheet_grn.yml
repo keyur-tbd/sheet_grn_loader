@@ -325,6 +325,14 @@ jobs:
           CWO_TOKEN_JSON: token_birbal_drive.json
           # DISPATCH_PLAN_FOLDER_IDS: '1hNDiQg_38_e5hehPKKD03ls500OQI5F7,<FY 28 folder id>'
         run: python dispatch_plan_loader.py
+      # Truck sizes for the lead time on Dispatch & Stock (migration 577): the logistics team's Intercity Logistics Tracker
+      # -> public.plant_truck_log. Written only when the sheet moved.
+      - name: Truck log
+        if: ${{ !cancelled() && steps.token.outputs.skip != '1' }}
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          CWO_TOKEN_JSON: token_birbal_drive.json
+        run: python truck_log_loader.py
       # Birbal's Manpower (migration 560): the plant HR team's "Shift Schedule" sheet -- people required by shift and department,
       # the daily attendance and the contractors by shift -> public.plant_manpower_*. Written only when the sheet moved.
       - name: Manpower
