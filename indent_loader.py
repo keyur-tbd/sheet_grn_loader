@@ -7,6 +7,9 @@ Source: one Google Sheet, shared with birbal@. Per financial year from FY27:
 A new year's tabs are picked up by their names. Each tab is replaced whole, only when it changed, and never when it
 suddenly holds less than half of what was loaded before (a cleared or half-filtered tab).
 
+From the Opex tab of the year BEFORE the first one only the lines whose PO the ERP received or billed since that April are
+taken: indented last year, booked this year (Birbal's Plant Costs shows them against the bill).
+
 Only what the team indented is taken; receipt, bill and payment come from the ERP by PO number.
 
 Environment: as cwo_loader.py (SUPABASE_DB_URL, CWO_TOKEN_JSON / RTV_SUPPORT_TOKEN_JSON), INDENT_SHEET_ID to override.
@@ -28,6 +31,7 @@ from cwo_loader import MONTHS, as_date, connect, google, header_index, norm, num
 
 DEFAULT_SHEET = '19JoOtQvsGvZ5Q8Ox8oi9Ae1nExnmhl6WMnTfkMffFbQ'
 FIRST_FY = 27                               # the ERP's GRN-to-invoice links start in April 2026
+CARRY_FY = FIRST_FY - 1                     # its Opex lines only where the PO was received or billed from FIRST_FY's April on
 BUY_TAB = re.compile(r'^\s*FY\s*(\d{2})[\s_]*(opex|capex)\s*$', re.I)
 ITEM_TAB = re.compile(r'^\s*FY\s*(\d{2})\s*indent\s*sheet\s*$', re.I)
 PO_RE = re.compile(r'^PO(\d{2})-0*(\d{1,6})$')
@@ -126,6 +130,15 @@ BUY_COLS = ['row_no', 'po_no', 'po_date', 'indent_month', 'vendor_name', 'descri
 ITEM_COLS = ['sr_no', 'item_name', 'qty_text', 'cost_text', 'total_value', 'indent_date', 'received_date', 'status', 'remark']
 
 
+def carried(cur, rows):
+    """The lines of last year's tab whose PO has a receipt or a bill from 1 April of FIRST_FY on."""
+    pos = sorted({r[1] for r in rows if r[1]})
+    cur.execute('select distinct order_no from warehouse.purchase_p2p_lines where order_no = any(%s) '
+                'and greatest(grn_date, invoice_date) >= %s', (pos, dt.date(2000 + FIRST_FY - 1, 4, 1)))
+    live = {x[0] for x in cur.fetchall()}
+    return [r for r in rows if r[1] in live]
+
+
 def plain(rows):
     return sorted(tuple(round(float(v), 4) if isinstance(v, (int, float)) or type(v).__name__ == 'Decimal' else v for v in r) for r in rows)
 
@@ -160,10 +173,15 @@ def main():
     f = {'id': os.environ.get('INDENT_SHEET_ID') or DEFAULT_SHEET, 'name': 'Monthly Indent'}
     meta = with_retry(sheets.spreadsheets().get(spreadsheetId=f['id'], fields='sheets(properties(title))'), f['name'])
 
-    jobs = []
+    jobs, last_year = [], None
     for t in (s['properties']['title'] for s in meta['sheets']):
         b, i = BUY_TAB.match(t), ITEM_TAB.match(t)
         m = b or i
+        if b and int(b.group(1)) == CARRY_FY and b.group(2).lower() == 'opex':
+            last_year = parse_buys(read_tab(sheets, f, t), CARRY_FY)
+            if last_year is None:
+                raise RuntimeError(f'{t}: the header row was not found')
+            continue
         if not m or int(m.group(1)) < FIRST_FY:
             continue
         fy = int(m.group(1))
@@ -188,6 +206,12 @@ def main():
                 return 0
             for table, cols, scope, rows in jobs:
                 replace_tab(cur, table, cols, scope, rows, f['id'], args.dry_run)
+            if last_year:
+                rows = carried(cur, last_year)
+                if rows:                         # none = the ERP table is being rebuilt; keep what is there
+                    replace_tab(cur, 'plant_indent_lines', BUY_COLS, {'fy': f'FY{CARRY_FY}', 'kind': 'Opex'}, rows, f['id'], args.dry_run)
+                else:
+                    log.warning('FY%d Opex: no line with a PO received or billed since April; left as it was', CARRY_FY)
         conn.rollback() if args.dry_run else conn.commit()
     finally:
         conn.close()
