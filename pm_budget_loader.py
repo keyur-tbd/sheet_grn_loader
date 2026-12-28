@@ -44,10 +44,9 @@ LEGACY = {
                           ('meta awareness', 'TBD Awareness Meta', None),
                           ('google awareness', 'TBD Awareness Google', None)],
 }
-LEGACY_NOTES = {
-    dt.date(2026, 6, 1): ['The tab plans awareness two ways, each making the same total. The board uses the second (quick commerce, '
-                          'Instagram and Google), which is where the ads ran.'],
-}
+# June plans awareness two ways, each making the same total: the second is the one used (marketing team, 2026-12-28).
+# August's detail has a Masthead its budget table does not list: it is inside the total (same answer), so it is not noted.
+MASTHEAD_IN_TOTAL = {dt.date(2026, 8, 1)}
 
 
 def text(v) -> str:
@@ -161,7 +160,7 @@ def parse(month, rows):
     if total is None:
         raise ValueError('no "Total Budget" at the top of the tab')
     secs = sections(rows)
-    notes = list(LEGACY_NOTES.get(month, []))
+    notes = []
     lines = overview(rows)
     if lines is None:
         if month not in LEGACY:
@@ -199,7 +198,7 @@ def parse(month, rows):
         have = sum(r[7] for r in out if r[6] == dest and 'retarget' not in norm(r[2]))
         if label in secs and have and abs(secs[label] - have) >= 1:
             notes.append(f'{label.capitalize()} is {lakh(have)} in the budget table and {lakh(secs[label])} in the detail below it.')
-    if 'youtube masthead' in secs and 'YouTube Masthead' not in dests:
+    if 'youtube masthead' in secs and 'YouTube Masthead' not in dests and month not in MASTHEAD_IN_TOTAL:
         notes.append(f'The detail has a YouTube Masthead of {lakh(secs["youtube masthead"])} that the budget table does not list.')
     extra = secs.get('awareness plan ( new product )')
     if extra:
