@@ -386,3 +386,26 @@ jobs:
           SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
           GOOGLE_TOKEN_JSON: token.json
         run: python complaints_loader.py
+
+  # Monthly Meta + Google budget for Birbal's Performance Marketing board (migration 618): the marketing team's "Media Plan 26- 27"
+  # sheet, a tab a month -> warehouse.pm_media_plan + pm_media_plan_month, written only when it moved. Two Sheets reads a run. The
+  # instamart@ token reads the sheet: runs after complaints, one instamart@ job at a time (see the quota note above).
+  pm_budget:
+    needs: complaints
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - name: Restore the Google token
+        run: echo "${{ secrets.GOOGLE_TOKEN_JSON_B64 }}" | base64 -d > token.json
+      - name: Media budget
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          GOOGLE_TOKEN_JSON: token.json
+          # PM_BUDGET_SHEET_ID: '<next year file id>'
+        run: python pm_budget_loader.py
