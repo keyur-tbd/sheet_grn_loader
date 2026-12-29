@@ -10,6 +10,8 @@ suddenly holds less than half of what was loaded before (a cleared or half-filte
 From the Opex tab of the year BEFORE the first one only the lines whose PO the ERP received or billed since that April are
 taken: indented last year, booked this year (Birbal's Plant Costs shows them against the bill).
 
+"Indent No." (IND27-0001, Birbal migration 624) is read when the tab has that column.
+
 Only what the team indented is taken; receipt, bill and payment come from the ERP by PO number.
 
 Environment: as cwo_loader.py (SUPABASE_DB_URL, CWO_TOKEN_JSON / RTV_SUPPORT_TOKEN_JSON), INDENT_SHEET_ID to override.
@@ -35,9 +37,11 @@ CARRY_FY = FIRST_FY - 1                     # its Opex lines only where the PO w
 BUY_TAB = re.compile(r'^\s*FY\s*(\d{2})[\s_]*(opex|capex)\s*$', re.I)
 ITEM_TAB = re.compile(r'^\s*FY\s*(\d{2})\s*indent\s*sheet\s*$', re.I)
 PO_RE = re.compile(r'^PO(\d{2})-0*(\d{1,6})$')
+IND_RE = re.compile(r'^IND(\d{2})-?0*(\d{1,6})$')
 GRN_RE = re.compile(r'^(\d{2})(PR|RP)-0*(\d{1,6})$')
 
 BUY_HEADERS = {
+    'indent no.': 'indent', 'indent no': 'indent', 'indent number': 'indent',
     'po no': 'po', 'po date': 'po_date', 'indent date/po date': 'po_date', 'indent month': 'month',
     'vendor details': 'vendor', 'description': 'description', 'quantity': 'qty', 'uom': 'uom', 'grn no': 'grn', 'grn.no': 'grn',
     'bill amt excl tax': 'amount', 'bill amt': 'amount', 'type of main': 'head', 'bill date': 'bill_date', 'bill no': 'bill_no',
@@ -60,6 +64,13 @@ def text(v):
 def po_no(v):
     m = PO_RE.match(norm(v).upper().replace(' ', ''))
     return f'PO{m.group(1)}-{int(m.group(2)):06d}' if m else None
+
+
+def indent_no(v):
+    """IND27-0001, however it was typed ('ind27-1', 'IND 27-0001'). Anything else stays as typed."""
+    s = norm(v).upper().replace(' ', '')
+    m = IND_RE.match(s)
+    return f'IND{m.group(1)}-{int(m.group(2)):04d}' if m else text(v)
 
 
 def grn_no(v):
@@ -95,17 +106,19 @@ def parse_buys(grid, fy):
     h, idx = find_head(grid, BUY_HEADERS, {'month', 'vendor', 'description', 'amount'})
     if h is None:
         return None
-    idx.setdefault('po', 0)                  # the Capex tab leaves the PO column without a heading
+    # the Capex tab leaves the PO column without a heading: the first blank one, wherever a new column has moved it
+    idx.setdefault('po', next((i for i, v in enumerate(grid[h]) if not norm(v)), 0))
     out = []
     for n, row in enumerate(grid[h + 1:], h + 2):
         c = lambda k: row[idx[k]] if k in idx and idx[k] < len(row) else None   # noqa: E731,B023
         po, vendor, what, amount = po_no(c('po')), text(c('vendor')), text(c('description')), num(c('amount'))
-        if not (vendor or what) or (po is None and amount is None):
+        ind = indent_no(c('indent'))         # raised, so kept, even with no PO and no amount yet
+        if not (vendor or what) or (po is None and amount is None and ind is None):
             continue
         m = month_of(c('month'), fy)
         near = m + dt.timedelta(days=14) if m else None
         out.append((n, po, as_date(c('po_date'), near), m, vendor, what, text(c('qty')), text(c('uom')), grn_no(c('grn')), amount,
-                    head_of(c('head')), text(c('bill_no')), as_date(c('bill_date'), near), text(c('payment')), text(c('remark'))))
+                    head_of(c('head')), text(c('bill_no')), as_date(c('bill_date'), near), text(c('payment')), text(c('remark')), ind))
     return out
 
 
@@ -126,7 +139,7 @@ def parse_items(grid, fy):
 
 
 BUY_COLS = ['row_no', 'po_no', 'po_date', 'indent_month', 'vendor_name', 'description', 'qty_text', 'uom', 'grn_no', 'amount', 'head',
-            'bill_no', 'bill_date', 'payment_status', 'remark']
+            'bill_no', 'bill_date', 'payment_status', 'remark', 'indent_no']
 ITEM_COLS = ['sr_no', 'item_name', 'qty_text', 'cost_text', 'total_value', 'indent_date', 'received_date', 'status', 'remark']
 
 
