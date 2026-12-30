@@ -241,6 +241,8 @@ def item_id(v) -> str:
     if isinstance(v, float) and v.is_integer():
         v = int(v)
     s = norm(v)
+    if re.fullmatch(r'[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}', s):
+        return s.lower()                   # Zepto's SKU id: some tabs type it in capitals, Birbal's map is lower case
     return s[:-2] if re.fullmatch(r'\d+\.0', s) else s
 
 
